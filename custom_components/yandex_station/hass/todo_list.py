@@ -1,134 +1,92 @@
+"""Three-way synchronization with Alice's native list using public HA To-do services."""
 import logging
-import re
 
-from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from ..core.yandex_quasar import YandexQuasar
+from ..core.yandex_shopping import item_key
 
 _LOGGER = logging.getLogger(__package__)
-
-RE_TODO = re.compile(r"^\d+\) (.+)$", re.MULTILINE)
-
-STORE_VERSION = 1
-STORE_KEY = "yandex_station.todo"
+STORE_KEY = "yandex_station.native_shopping"
 
 
-def alice_text(items: list[str]) -> str:
-    """Собрать нумерованный текст в формате карточки Алисы (под RE_TODO)."""
-    return "\n".join(f"{i + 1}) {name}" for i, name in enumerate(items))
-
-
-async def get_todo_items(hass: HomeAssistant, entity_id: str) -> list[dict]:
+async def get_todo_items(hass, entity_id):
     response = await hass.services.async_call(
-        "todo",
-        "get_items",
-        {"entity_id": entity_id},
-        blocking=True,
-        return_response=True,
+        "todo", "get_items", {"entity_id": entity_id}, blocking=True, return_response=True,
     )
-
-    if not response:
-        return []
-
-    data = response.get(entity_id)
-
-    if not data:
-        return []
-
-    return data.get("items", [])
+    if not response or entity_id not in response or "items" not in response[entity_id]:
+        raise ValueError("HA did not return the requested To-do list; no changes applied")
+    return response[entity_id]["items"]
 
 
-async def todo_save(hass: HomeAssistant, entity_id: str, alice_data: str) -> None:
-    alice_items = set(RE_TODO.findall(alice_data))
+def plan(items, remote, baseline):
+    active = {item_key(i["summary"]) for i in items if i.get("status") != "completed"}
+    completed = {item_key(i["summary"]) for i in items if i.get("status") == "completed"}
+    previous_local = set(baseline.get("local", []))
+    remote_deleted = set(baseline.get("remote", [])) - set(remote)
+    remove_remote = (completed | (previous_local - active - completed)) & set(remote)
+    add_remote = active - set(remote) - remote_deleted
+    remove_local = (remote_deleted & active) | completed
+    return add_remote, remove_remote, remove_local
 
-    items = await get_todo_items(hass, entity_id)
 
-    existing = {item.get("summary"): item for item in items if item.get("summary")}
+async def shopping_sync(hass, quasar, entity_id):
+    # One lock per account also serializes calls originating from different speakers.
+    async with quasar.shopping as shopping:
+        try:
+            items = await get_todo_items(hass, entity_id)
+            originals = {item_key(i["summary"]): i for i in items}
+            if len(originals) != len(items):
+                raise ValueError("Duplicate HA shopping item names; automatic sync paused")
+            remote = await shopping.items()
+            store = Store(hass, 1, STORE_KEY)
+            store_data = await store.async_load() or {}
+            baseline = store_data.get(entity_id, {})
+            add, remove, remove_local = plan(items, remote, baseline)
 
-    # Удаляем отсутствующие
-    for summary, item in existing.items():
-        if summary not in alice_items:
-            uid = item.get("uid") or item.get("id") or item.get("item_id")
+            for key in sorted(remove):
+                remote = await shopping.remove(remote[key])
+            for key in sorted(add):
+                remote = await shopping.add(originals[key]["summary"])
 
-            if uid:
-                try:
-                    await hass.services.async_call(
-                        "todo",
-                        "remove_item",
-                        {"entity_id": entity_id, "item": uid},
-                        blocking=True,
-                    )
-                except Exception:
-                    _LOGGER.exception("Failed to remove todo item: %s", summary)
+            # A user may edit the list while cloud calls are in flight. Retry next time
+            # with the previous baseline instead of overwriting those edits.
+            if await get_todo_items(hass, entity_id) != items:
+                _LOGGER.info("Shopping list changed during sync; deferring HA reconciliation")
+                return
 
-    # Добавляем новые
-    for summary in alice_items:
-        if summary not in existing:
-            try:
+            async def call(service, **data):
                 await hass.services.async_call(
-                    "todo",
-                    "add_item",
-                    {"entity_id": entity_id, "item": summary},
-                    blocking=True,
+                    "todo", service, {"entity_id": entity_id, **data}, blocking=True,
                 )
-            except Exception:
-                _LOGGER.exception("Failed to add todo item: %s", summary)
 
-
-async def shopping_sync(
-    hass: HomeAssistant, quasar: YandexQuasar, entity_id: str
-) -> None:
-    try:
-        # Элементы из списка Home Assistant
-        items = await get_todo_items(hass, entity_id)
-
-        # Полностью облачный синк (стриминговая Алиса убила локальный glagol-путь,
-        # issue #631): читаем и пишем список Алисы через rpc.alice notes API.
-        note = await quasar.get_shopping_note()
-        if note is None:
-            _LOGGER.warning("todo_sync: облачный «Список покупок» не найден")
-            return
-
-        note_id = note["note_id"]
-        alice = quasar.note_active_items(note)  # {текст: subtask_id}
-
-        store = Store(hass, STORE_VERSION, STORE_KEY)
-        store_data = await store.async_load() or {}
-
-        # Элементы ранее синхронизированные с алисой
-        previous_alice_items = set(store_data.get(entity_id) or [])
-        current_todo = {item.get("summary") for item in items if item.get("summary")}
-
-        # Выполненные в ToDo → удалить у Алисы (галка = куплено = убрать из
-        # списка, как в исходном glagol-синке)
-        for item in items:
-            summary = item.get("summary")
-            if summary and item.get("status") == "completed" and summary in alice:
-                await quasar.delete_shopping_item(note_id, alice[summary])
-
-        # Удалённые пользователем из ToDo → удалить у Алисы
-        for summary in previous_alice_items - current_todo:
-            if summary in alice:
-                await quasar.delete_shopping_item(note_id, alice[summary])
-
-        # Добавляем Алисе новые активные элементы (которых нет у неё и которые
-        # пользователь ранее не удалял из Алисы)
-        for item in items:
-            status = item.get("status", "needs_action")
-            summary = item.get("summary")
-            if status == "completed" or not summary:
-                continue
-            if summary in alice or summary in previous_alice_items:
-                continue
-            await quasar.add_shopping_item(note_id, summary)
-
-        # Перечитать актуальный список Алисы, отразить в ToDo и обновить Store
-        note = await quasar.get_shopping_note()
-        card_text = alice_text(list(quasar.note_active_items(note).keys()))
-        await todo_save(hass, entity_id, card_text)
-
-        store_data[entity_id] = set(RE_TODO.findall(card_text))
-        await store.async_save(store_data)
-    except Exception as e:
-        _LOGGER.error("todo_sync", exc_info=e)
+            expected = items
+            for key in sorted(remove_local):
+                if key not in remote:
+                    if await get_todo_items(hass, entity_id) != expected:
+                        return
+                    await call("remove_item", item=originals[key]["uid"])
+                    expected = [i for i in expected if i["uid"] != originals[key]["uid"]]
+            for key, name in remote.items():
+                if key not in {item_key(i["summary"]) for i in expected}:
+                    if await get_todo_items(hass, entity_id) != expected:
+                        return
+                    await call("add_item", item=name)
+                    actual = await get_todo_items(hass, entity_id)
+                    additions = [i for i in actual if i["uid"] not in {v["uid"] for v in expected}]
+                    if (len(additions) != 1 or item_key(additions[0]["summary"]) != key
+                            or additions[0].get("status") == "completed"
+                            or [i for i in actual if i not in additions] != expected):
+                        return
+                    expected = actual
+            final = await get_todo_items(hass, entity_id)
+            if final != expected:
+                return
+            # Never persist sets: HA storage is JSON, and stable HA UIDs are retained.
+            store_data[entity_id] = {
+                "local": sorted(item_key(i["summary"]) for i in final),
+                "remote": sorted(remote),
+            }
+            await store.async_save(store_data)
+        except Exception:
+            _LOGGER.exception("Native Alice shopping sync failed; no empty-list fallback")
+            raise

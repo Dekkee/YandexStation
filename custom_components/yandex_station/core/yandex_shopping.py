@@ -12,9 +12,19 @@ import uuid
 from aiohttp import WSMsgType
 
 
+# Match only constrained spelling and agreement changes. A similar-looking
+# product or a different quantity must never authorize a deletion.
+ALOE = re.compile(r"\bс алое\b")
+ACCUSATIVE = re.compile(r"([а-я]{2,})ую ([а-я]{2,})у")
+
+
 def item_key(name: str) -> str:
     name = " ".join(unicodedata.normalize("NFKC", name).casefold().replace("ё", "е").split())
     name = name.replace("\u200b", "").replace("\ufeff", "").strip()
+    name = ALOE.sub("с алоэ", name)
+    # A two-word adjective + noun in the feminine accusative.
+    if match := ACCUSATIVE.fullmatch(name):
+        name = f"{match[1]}ая {match[2]}а"
     words = "ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать двадцать".split()
     numbers = {word: str(i) for i, word in enumerate(words)}
     numbers.update({"одна": "1", "две": "2"})

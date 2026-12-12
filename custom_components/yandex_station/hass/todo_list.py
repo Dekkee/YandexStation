@@ -21,8 +21,10 @@ async def get_todo_items(hass, entity_id):
 def plan(items, remote, baseline):
     active = {item_key(i["summary"]) for i in items if i.get("status") != "completed"}
     completed = {item_key(i["summary"]) for i in items if i.get("status") == "completed"}
-    previous_local = set(baseline.get("local", []))
-    remote_deleted = set(baseline.get("remote", [])) - set(remote)
+    # Earlier versions stored keys before spelling and case normalization.
+    previous_local = {item_key(key) for key in baseline.get("local", [])}
+    previous_remote = {item_key(key) for key in baseline.get("remote", [])}
+    remote_deleted = previous_remote - set(remote)
     remove_remote = (completed | (previous_local - active - completed)) & set(remote)
     add_remote = active - set(remote) - remote_deleted
     remove_local = (remote_deleted & active) | completed

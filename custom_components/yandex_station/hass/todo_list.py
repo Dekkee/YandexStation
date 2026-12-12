@@ -46,7 +46,13 @@ async def shopping_sync(hass, quasar, entity_id):
             for key in sorted(remove):
                 remote = await shopping.remove(remote[key])
             for key in sorted(add):
-                remote = await shopping.add(originals[key]["summary"])
+                try:
+                    remote = await shopping.add(originals[key]["summary"])
+                except ValueError as exc:
+                    if getattr(shopping, "failure", ""):
+                        shopping.failure += f"; Alice-only before request={sorted(remote.keys() - originals.keys())!r}"
+                        raise ValueError(shopping.failure) from exc
+                    raise
 
             # A user may edit the list while cloud calls are in flight. Retry next time
             # with the previous baseline instead of overwriting those edits.

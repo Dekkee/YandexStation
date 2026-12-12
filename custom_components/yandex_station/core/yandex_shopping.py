@@ -14,6 +14,7 @@ from aiohttp import WSMsgType
 
 def item_key(name: str) -> str:
     name = " ".join(unicodedata.normalize("NFKC", name).casefold().replace("ё", "е").split())
+    name = name.replace("\u200b", "").replace("\ufeff", "").strip()
     words = "ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать двадцать".split()
     numbers = {word: str(i) for i, word in enumerate(words)}
     numbers.update({"одна": "1", "две": "2"})
@@ -50,13 +51,14 @@ class YandexShopping:
         self.device_id = uuid.uuid4().hex
         self.seq = 0
         self.blocked = False
+        self.failure = ""
         self.dialog_id = ""
 
     async def __aenter__(self):
         await self.lock.acquire()
         try:
             if self.blocked:
-                raise ValueError("Unexpected Alice mutation; automatic sync paused until integration reload")
+                raise ValueError(self.failure or "Unexpected Alice mutation; automatic sync paused until integration reload")
             # Refuse an unauthenticated/expired session before any list reconciliation.
             if not await self.session.refresh_cookies():
                 raise ConnectionError("Alice shopping session is not authenticated")
@@ -150,23 +152,35 @@ class YandexShopping:
         raise ValueError("Alice did not return a valid shopping list; list preserved")
 
     async def add(self, name):
-        before = await self.items()
-        self.blocked = True  # A timeout after sending a write has an unknown outcome.
-        await self.ask("Добавь в список покупок " + name)
-        items = await self.items()
-        if set(items) != set(before) | {item_key(name)}:
-            self.blocked = True
-            raise ValueError("Unexpected Alice addition result; automatic sync paused")
-        self.blocked = False
-        return items
+        return await self._change(name, adding=True)
 
     async def remove(self, name):
+        return await self._change(name, adding=False)
+
+    async def _change(self, name, *, adding):
         before = await self.items()
+        key = item_key(name)
+        if (key in before) == adding:
+            return before
+
+        expected = set(before) | {key} if adding else set(before) - {key}
+        command = "Добавь в список покупок " if adding else "Удали из списка покупок "
+        self.failure = ""
         self.blocked = True  # A timeout after sending a write has an unknown outcome.
-        await self.ask("Удали из списка покупок " + name)
+        await self.ask(command + name)
         items = await self.items()
-        if set(items) != set(before) - {item_key(name)}:
-            self.blocked = True
-            raise ValueError("Unexpected Alice removal result; automatic sync paused")
+        if items.keys() == before.keys():
+            # A read immediately after a write can be stale. Never repeat the command.
+            await asyncio.sleep(1)
+            items = await self.items()
+        if items.keys() != expected:
+            missing = sorted(expected - items.keys())
+            extra = sorted(items.keys() - expected)
+            operation = "addition" if adding else "removal"
+            self.failure = (
+                f"Unexpected Alice {operation} result for {key!r}: "
+                f"missing={missing!r}, extra={extra!r}; automatic sync paused"
+            )
+            raise ValueError(self.failure)
         self.blocked = False
         return items

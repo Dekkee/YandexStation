@@ -216,3 +216,53 @@ def test_changed_target_and_unexpected_addition():
 
 def test_invisible_marks():
     assert item_key("\ufeffСы\u200bр") == "сыр"
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("media_id", ["update", "todo.groceries"])
+def test_shopping_dispatch_without_speaker_commands(monkeypatch, local, media_id):
+    from custom_components.yandex_station.core.yandex_station import YandexStationBase
+
+    sync = AsyncMock()
+    monkeypatch.setattr(todo_list, "shopping_sync", sync)
+    from custom_components.yandex_station.hass import shopping_list
+    monkeypatch.setattr(shopping_list, "todo_sync", sync)
+    hass = SimpleNamespace(async_create_background_task=lambda coro, name: asyncio.create_task(coro))
+    station = SimpleNamespace(local_state=local, hass=hass, quasar=object(),
+                              name="Station", debug=lambda message: None)
+    asyncio.run(YandexStationBase.async_play_media(station, "shopping_list", media_id))
+    entity_id = "todo.shopping_list" if media_id == "update" else media_id
+    sync.assert_awaited_once_with(hass, station.quasar, entity_id)
+
+
+def test_inflections_keep_distinct_products_separate():
+    assert item_key("Мыло с алое") == item_key("мыло с алоэ")
+    assert item_key("Алое яблоко") != item_key("Алоэ яблоко")
+    assert item_key("Зубную пасту") == item_key("Зубная паста")
+    assert item_key("Томатную пасту") != item_key("Зубная паста")
+    assert item_key("Молоко 1 л") != item_key("Молоко 2 л")
+    with pytest.raises(ValueError, match="duplicate"):
+        parse_items("В списке покупок 2 товара:\n1) томатная паста\n2) томатную пасту")
+
+
+def test_old_keys_still_propagate_deletions():
+    baseline = {"local": ["пену с алое"], "remote": ["томатную пасту"]}
+    local = [{"summary": "Томатная паста"}]
+    remote = {"пену с алоэ": "Пену с алоэ"}
+    assert todo_list.plan(local, remote, baseline) == (set(), set(remote), {"томатная паста"})
+
+
+def test_confirm_inflected_addition_and_preserve_local_name(monkeypatch):
+    async def run():
+        original = {"uid": "stable", "summary": "Томатная паста", "status": "needs_action"}
+        hass, quasar, items, store, calls = setup(monkeypatch, [original], {})
+        client = YandexShopping(None)
+        reply = "В списке покупок 1 товар:\n1) томатную пасту"
+        client.ask = AsyncMock(side_effect=["Список покупок пуст", "Готово", reply])
+        quasar.shopping.add = client.add
+        await todo_list.shopping_sync(hass, quasar, "todo.shopping_list")
+        quasar.shopping.remote = parse_items(reply)
+        await todo_list.shopping_sync(hass, quasar, "todo.shopping_list")
+        assert items == [original] and not calls and not client.blocked
+        assert client.ask.await_count == 3
+    asyncio.run(run())

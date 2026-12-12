@@ -184,3 +184,35 @@ def test_unexpected_or_uncertain_cloud_write_blocks_next_sync():
         with pytest.raises(TimeoutError): await client.add('хлеб')
         assert client.blocked
     asyncio.run(run())
+
+
+def test_delayed_confirmation_never_repeats_write():
+    async def run():
+        client = YandexShopping(None)
+        client.items = AsyncMock(side_effect=[{}, {}, {"сыр": "Сыр"}])
+        client.ask = AsyncMock(return_value="Готово")
+        assert await client.add("Сыр") == {"сыр": "Сыр"}
+        client.ask.assert_awaited_once()
+        assert not client.blocked
+    asyncio.run(run())
+
+
+def test_changed_target_and_unexpected_addition():
+    async def run():
+        client = YandexShopping(None)
+        client.items = AsyncMock(side_effect=[{"сыр": "Сыр"}, {}, {}, {"рис": "Рис"}])
+        client.ask = AsyncMock(return_value="Готово")
+        assert await client.add("Сыр") == {"сыр": "Сыр"}
+        assert await client.remove("Сыр") == {}
+        client.ask.assert_not_awaited()
+        with pytest.raises(ValueError, match="missing=.*сыр.*extra=.*рис"):
+            await client.add("Сыр")
+        with pytest.raises(ValueError, match="missing=.*сыр.*extra=.*рис"):
+            async with client:
+                pass
+        client.ask.assert_awaited_once()
+    asyncio.run(run())
+
+
+def test_invisible_marks():
+    assert item_key("\ufeffСы\u200bр") == "сыр"

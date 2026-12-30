@@ -2,6 +2,19 @@ reload:
   name: Reload
   description: Reload Yandex Station notify services.
 
+get_shopping_list:
+  name: Get shopping list
+  description: Read the native Alice list and sync pause status without changing either list. Admin only.
+  fields:
+    station:
+      name: Station
+      description: Select the station whose Yandex account owns the list.
+      required: true
+      selector:
+        entity:
+          integration: yandex_station
+          domain: media_player
+
 send_command:
   name: Send Command
   description: Send command to Yandex.Station.

@@ -479,3 +479,31 @@ def test_split_only_accepts_exact_new_parts(before, after):
         assert client.blocked
 
     asyncio.run(run())
+
+
+def test_admin_read_does_not_clear_paused_sync(monkeypatch):
+    from unittest.mock import Mock
+    from homeassistant.helpers import service
+    from custom_components import yandex_station as ys
+
+    async def run():
+        writer = YandexShopping(None)
+        writer.blocked = True
+        reader = FakeShopping({"чай": "Чай"})
+        monkeypatch.setattr(ys, "YandexShopping", lambda session: reader)
+        station = SimpleNamespace(entity_id="media_player.test", quasar=SimpleNamespace(
+            shopping=writer, session=None))
+        data = {ys.DATA_SPEAKERS: {"id": {"entity": station}}, ys.DATA_CONFIG: {}}
+        hass = SimpleNamespace(data={ys.DOMAIN: data}, services=Mock())
+        register = Mock()
+        monkeypatch.setattr(service, "async_register_admin_service", register)
+        await ys._init_services(hass)
+        handler = register.call_args.args[3]
+        assert await handler(SimpleNamespace(data={"station": "media_player.test"})) == {
+            "items": ["Чай"], "paused": True,
+        }
+        assert writer.blocked and not writer.lock.locked() and not reader.calls
+        with pytest.raises(ValueError):
+            await handler(SimpleNamespace(data={"station": "media_player.other"}))
+
+    asyncio.run(run())

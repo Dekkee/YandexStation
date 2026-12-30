@@ -33,6 +33,7 @@ from .core.const import CONF_MEDIA_PLAYERS, DATA_CONFIG, DATA_SPEAKERS, DOMAIN
 from .core.yandex_glagol import YandexIOListener
 from .core.yandex_quasar import YandexQuasar
 from .core.yandex_session import YandexSession
+from .core.yandex_shopping import YandexShopping
 from .core.yandex_station import YandexStationBase
 from .hass import hass_utils
 
@@ -282,6 +283,23 @@ async def _init_services(hass: HomeAssistant):
             "send_command",
             send_command,
             supports_response=SupportsResponse.OPTIONAL,
+        )
+
+        async def get_shopping_list(call: ServiceCall) -> ServiceResponse:
+            """Inspect Alice without reconciling lists or clearing a paused writer."""
+            for speaker in speakers.values():
+                entity = speaker.get("entity")
+                if entity and entity.entity_id == call.data["station"]:
+                    quasar = entity.quasar
+                    async with quasar.shopping.lock, YandexShopping(quasar.session) as reader:
+                        items = await reader.items()
+                        return {"items": list(items.values()), "paused": quasar.shopping.blocked}
+            raise ValueError("Yandex station not found")
+
+        service.async_register_admin_service(
+            hass, DOMAIN, "get_shopping_list", get_shopping_list,
+            schema=vol.Schema({vol.Required("station"): cv.entity_id}),
+            supports_response=SupportsResponse.ONLY,
         )
     except ImportError as e:
         _LOGGER.warning(repr(e))

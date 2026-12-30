@@ -6,7 +6,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
 from ..core.const import DOMAIN
-from ..core.yandex_shopping import item_key
+from ..core.yandex_shopping import SplitAddition, item_key
 
 _LOGGER = logging.getLogger(__package__)
 STORE_KEY = "yandex_station.native_shopping"
@@ -32,6 +32,23 @@ def plan(items, remote, baseline):
     add_remote = active - set(remote) - remote_deleted
     remove_local = (remote_deleted & active) | completed
     return add_remote, remove_remote, remove_local
+
+
+def grouped_items(remote, splits, originals):
+    """Expose a confirmed split as one HA item while any of its parts remain."""
+    result = remote.copy()
+    for key, parts in list(splits.items()):
+        # Forget missing parts so a later independent purchase stays independent.
+        live = [part for part in parts if part in remote]
+        if not live or key in remote:
+            del splits[key]
+            continue
+        splits[key] = live
+        for part in live:
+            if part not in originals:
+                result.pop(part, None)
+        result[key] = originals.get(key, {}).get("summary", key)
+    return result
 
 
 async def shopping_sync(hass, quasar, entity_id):
@@ -60,7 +77,8 @@ async def shopping_sync(hass, quasar, entity_id):
                 legacy = store_data.pop(entity_id, {})
                 baseline = legacy if accounts == {quasar.entry_id} else {}
             baseline["entry_id"] = quasar.entry_id
-            add, remove, remove_local = plan(items, remote, baseline)
+            splits = baseline.setdefault("splits", {})
+            add, remove, remove_local = plan(items, grouped_items(remote, splits, originals), baseline)
 
             async def checkpoint(key, present):
                 # Commit only this confirmed operation. Other keys may still have
@@ -76,21 +94,35 @@ async def shopping_sync(hass, quasar, entity_id):
                 await store.async_save(store_data)
 
             for key in sorted(remove):
-                if await get_todo_items(hass, entity_id) != items:
-                    return
-                remote = await shopping.remove(remote[key])
+                for part in splits.get(key, [key]):
+                    # A separate HA row controls its own completion.
+                    if part not in remote or (part != key and part in originals):
+                        continue
+                    if await get_todo_items(hass, entity_id) != items:
+                        return
+                    remote = await shopping.remove(remote[part])
+                    if key in splits:
+                        splits[key] = [p for p in splits[key] if p in remote]
+                        if splits[key]:
+                            await checkpoint(key, True)
+                splits.pop(key, None)
                 await checkpoint(key, False)
             for key in sorted(add):
                 if await get_todo_items(hass, entity_id) != items:
                     return
                 try:
-                    remote = await shopping.add(originals[key]["summary"])
+                    result = await shopping.add(originals[key]["summary"])
                 except ValueError as exc:
                     if getattr(shopping, "failure", ""):
                         shopping.failure += f"; Alice-only before request={sorted(remote.keys() - originals.keys())!r}"
                         raise ValueError(shopping.failure) from exc
                     raise
 
+                if isinstance(result, SplitAddition):
+                    remote = result.items
+                    splits[key] = result.parts
+                else:
+                    remote = result
                 await checkpoint(key, True)
 
             # Replan from confirmed writes if HA changed while we were waiting.
@@ -103,6 +135,7 @@ async def shopping_sync(hass, quasar, entity_id):
                     "todo", service, {"entity_id": entity_id, **data}, blocking=True,
                 )
 
+            remote = grouped_items(remote, splits, originals)
             expected = items
             for key in sorted(remove_local):
                 if key not in remote:
@@ -130,6 +163,7 @@ async def shopping_sync(hass, quasar, entity_id):
                 "entry_id": quasar.entry_id,
                 "local": sorted(item_key(i["summary"]) for i in final),
                 "remote": sorted(remote),
+                "splits": splits,
             }
             await store.async_save(store_data)
         except Exception:

@@ -382,3 +382,100 @@ def test_update_rejects_missing_or_ambiguous_list(monkeypatch, count):
     with pytest.raises(ValueError, match="Shopping List"):
         asyncio.run(shopping_list.shopping_sync(None, None))
     sync.assert_not_awaited()
+
+
+def split_setup(monkeypatch):
+    name = "Чай зеленый или черный"
+    original = {"uid": "stable", "summary": name, "status": "needs_action"}
+    h, q, items, store, calls = setup(monkeypatch, [original], {})
+    client = YandexShopping(None)
+    client.ask = AsyncMock(return_value="Готово")
+    client.items = AsyncMock(side_effect=[{}, {"черный": "черный", "чай": "чай", "зеленый": "зеленый"}])
+
+    async def add(summary):
+        result = await client.add(summary)
+        q.shopping.remote = result.items.copy()
+        return result
+
+    q.shopping.add = add
+    return h, q, items, store, calls, client
+
+
+def test_split_keeps_one_row_and_remembers_only_live_parts(monkeypatch):
+    async def run():
+        h, q, items, store, calls, client = split_setup(monkeypatch)
+        entity = "todo.shopping_list"
+        original = copy.deepcopy(items)
+        await todo_list.shopping_sync(h, q, entity)
+        assert not client.blocked
+        assert store["list-id"]["splits"] == {"чай зеленый или черный": ["зеленый", "чай", "черный"]}
+        del q.shopping.remote["чай"]
+        await todo_list.shopping_sync(h, q, entity)
+        assert items == original and not calls
+        client.ask.assert_awaited_once()
+        q.shopping.remote["чай"] = "Чай"
+        items[0]["status"] = "completed"
+        await todo_list.shopping_sync(h, q, entity)
+        assert q.shopping.remote == {"чай": "Чай"}
+        assert [i["summary"] for i in items] == ["Чай"]
+        assert not store["list-id"]["splits"]
+
+    asyncio.run(run())
+
+
+def test_split_remote_removal_and_other_products(monkeypatch):
+    async def run():
+        h, q, items, store, calls, client = split_setup(monkeypatch)
+        entity = "todo.shopping_list"
+        await todo_list.shopping_sync(h, q, entity)
+        q.shopping.remote = {"сыр": "Сыр"}
+        await todo_list.shopping_sync(h, q, entity)
+        assert [i["summary"] for i in items] == ["Сыр"]
+        assert not store["list-id"]["splits"]
+        client.ask.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_split_interrupted_removal_and_separate_item(monkeypatch):
+    async def run():
+        h, q, items, store, calls, client = split_setup(monkeypatch)
+        entity = "todo.shopping_list"
+        await todo_list.shopping_sync(h, q, entity)
+        items[:] = [{"uid": "second", "summary": "Чай", "status": "needs_action"}]
+        remove = q.shopping.remove
+
+        async def fail_second(name):
+            if q.shopping.calls:
+                raise TimeoutError
+            return await remove(name)
+
+        q.shopping.remove = fail_second
+        with pytest.raises(TimeoutError):
+            await todo_list.shopping_sync(h, q, entity)
+        assert "зеленый" not in store["list-id"]["splits"]["чай зеленый или черный"]
+        q.shopping.remove = remove
+        await todo_list.shopping_sync(h, q, entity)
+        assert q.shopping.remote == {"чай": "чай"}
+        assert len(items) == 1 and not calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("before,after", [
+    ({"сыр"}, {"чай", "кофе"}),
+    ({"чай"}, {"чай", "кофе"}),
+    (set(), {"чай", "кофе", "сок"}),
+    (set(), {"ча", "й", "кофе"}),
+    (set(), {"чай", "сок"}),
+])
+def test_split_only_accepts_exact_new_parts(before, after):
+    async def run():
+        client = YandexShopping(None)
+        client.items = AsyncMock(side_effect=[{k: k for k in keys} for keys in (before, after)])
+        client.ask = AsyncMock(return_value="Готово")
+        with pytest.raises(ValueError, match="automatic sync paused"):
+            await client.add("Чай и кофе")
+        assert client.blocked
+
+    asyncio.run(run())

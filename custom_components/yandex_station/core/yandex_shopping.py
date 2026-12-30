@@ -8,6 +8,7 @@ import re
 import time
 import unicodedata
 import uuid
+from dataclasses import dataclass
 
 from aiohttp import WSMsgType
 
@@ -58,6 +59,29 @@ def parse_items(text: str) -> dict[str, str]:
             raise ValueError("Ambiguous duplicate Alice shopping items")
         items[key] = match[2].strip()
     return items
+
+
+@dataclass
+class SplitAddition:
+    items: dict[str, str]
+    parts: list[str]
+
+
+def is_exact_split(key: str, parts: list[str]) -> bool:
+    """Require a unique partition, allowing Alice to omit conjunctions between parts."""
+    if len(parts) < 2:
+        return False
+    remaining = set(parts)
+    while remaining:
+        matches = [part for part in remaining if key == part or key.startswith(part + " ")]
+        if len(matches) != 1:
+            return False
+        part = matches[0]
+        remaining.remove(part)
+        key = key[len(part):].lstrip()
+        if remaining:
+            key = re.sub(r"^(?:и|или) ", "", key)
+    return not key
 
 
 class YandexShopping:
@@ -196,6 +220,11 @@ class YandexShopping:
         if items.keys() != expected:
             missing = sorted(expected - items.keys())
             extra = sorted(items.keys() - expected)
+            # Only bind rows created by this write. A previously existing product
+            # must never become a deletion target of a compound HA item.
+            if adding and missing == [key] and is_exact_split(key, extra):
+                self.blocked = False
+                return SplitAddition(items, extra)
             operation = "addition" if adding else "removal"
             self.failure = (
                 f"Unexpected Alice {operation} result for {key!r}: "
